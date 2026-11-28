@@ -116,9 +116,46 @@ async function pollUntil(label, fn, { attempts = 120, delayMs = 5_000 } = {}) {
 
 /* --------------------------------------------------------------- google */
 
+/**
+ * Newest service-account key sitting in the download folder. The console
+ * saves it there with a generated name, so the operator does not have to
+ * copy a path anywhere.
+ */
+function findDownloadedKey() {
+  const dir = path.join(os.homedir(), 'Downloads');
+  let entries;
+  try { entries = fs.readdirSync(dir); } catch { return null; }
+  const candidates = entries
+    .filter((name) => name.toLowerCase().endsWith('.json'))
+    .map((name) => {
+      const file = path.join(dir, name);
+      try { return { file, mtime: fs.statSync(file).mtimeMs }; } catch { return null; }
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.mtime - a.mtime);
+  for (const candidate of candidates.slice(0, 40)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(candidate.file, 'utf8'));
+      if (parsed.type === 'service_account' && parsed.client_email && parsed.private_key) {
+        return candidate.file;
+      }
+    } catch {
+      // Not JSON, or not ours.
+    }
+  }
+  return null;
+}
+
 async function preflightSheets(env) {
   const spreadsheetId = need(env, 'GOOGLE_SHEETS_ID');
-  const keyPath = need(env, 'GOOGLE_SERVICE_ACCOUNT_JSON_FILE');
+  let keyPath = (env.GOOGLE_SERVICE_ACCOUNT_JSON_FILE || '').trim();
+  if (!keyPath) {
+    keyPath = findDownloadedKey() ?? '';
+    if (keyPath) log(`sheets: using ${keyPath}`);
+  }
+  if (!keyPath) {
+    throw new Error('no service account key: set GOOGLE_SERVICE_ACCOUNT_JSON_FILE or download one to ~/Downloads');
+  }
   if (!fs.existsSync(keyPath)) {
     throw new Error(`GOOGLE_SERVICE_ACCOUNT_JSON_FILE does not exist: ${keyPath}`);
   }
@@ -134,7 +171,19 @@ async function preflightSheets(env) {
     sheets: { spreadsheetId, serviceAccountJson, tab: 'Licenses' },
     settings: { leaseDays: 10, enrollOpen: true, minVersion: 664 },
   });
-  await store.init();
+  try {
+    await store.init();
+  } catch (error) {
+    const message = String(error?.message ?? error);
+    if (/permission|403|forbidden/i.test(message)) {
+      throw new Error(
+        'the service account cannot open the spreadsheet — open\n'
+        + `  https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit\n`
+        + `and share it with ${parsed.client_email} as Editor`,
+      );
+    }
+    throw new Error(`sheets init failed: ${message}`);
+  }
   log('sheets: tabs ready (Licenses, Requests, Nonces, Settings, Audit, Revocations)');
   return { spreadsheetId, serviceAccountJson, clientEmail: parsed.client_email };
 }
