@@ -3,4 +3,5 @@ dist/
 vendor-private-key.pem
 vendor-*-private-key.pem
 .env
+.pixie-setup.env
 *.log

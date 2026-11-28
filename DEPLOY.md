@@ -8,6 +8,42 @@ so do not regenerate the signing key unless you also rebuild the APK.
 
 ---
 
+## Fast path: one command
+
+Everything below section 3 is automated by `scripts/provision.mjs`. It creates
+the Sheet tabs, pushes the repo, creates the Render service with all env vars,
+waits for the first deploy, registers the webhook, and verifies the endpoints.
+
+You supply six values that only an account holder can obtain:
+
+```bash
+cp license-server/.pixie-setup.env.example ~/.pixie-setup.env
+chmod 600 ~/.pixie-setup.env
+$EDITOR ~/.pixie-setup.env
+cd license-server && node scripts/provision.mjs
+```
+
+| value | where |
+|---|---|
+| `GITHUB_TOKEN` | <https://github.com/settings/tokens> — classic, scope `repo` |
+| `RENDER_API_KEY` | <https://dashboard.render.com/u/settings#api-keys> |
+| `TELEGRAM_BOT_TOKEN` | @BotFather → `/newbot` |
+| `TELEGRAM_ADMIN_ID` | @userinfobot → `Id` |
+| `GOOGLE_SHEETS_ID` | the id in the spreadsheet URL |
+| `GOOGLE_SERVICE_ACCOUNT_JSON_FILE` | absolute path to the downloaded key |
+
+Validate the file without touching anything:
+
+```bash
+node scripts/provision.mjs --check
+```
+
+If the Render service name is not `pixie-license`, the APK needs a rebuild; the
+script prints the exact command when that happens. The sections below are the
+manual equivalent and the reference for what the script does.
+
+---
+
 ## 0. What is already done
 
 | item | state |
