@@ -1,0 +1,6 @@
+node_modules/
+dist/
+vendor-private-key.pem
+vendor-*-private-key.pem
+.env
+*.log

@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: pixie-license
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: GOOGLE_SHEETS_TAB
+        value: Licenses
+      - key: LEASE_SIGNING_KID
+        value: vendor-2
+      - key: LEASE_PREV_KIDS
+        value: vendor-1
+      - key: LEASE_KEY_OVERLAP_UNTIL
+        value: 2026-12-27T00:00:00Z
+      - key: DEFAULT_MIN_VERSION
+        value: "664"
+      - key: DEFAULT_LEASE_DAYS
+        value: "10"
+      - key: DEFAULT_ENROLL_OPEN
+        value: "true"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ADMIN_ID
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: LEASE_SIGNING_KEY_PEM
+        sync: false
+      - key: GOOGLE_SHEETS_ID
+        sync: false
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false
