@@ -32,6 +32,10 @@ const ENV_FILE = process.env.PIXIE_SETUP_ENV
   : path.join(os.homedir(), '.pixie-setup.env');
 
 const CHECK_ONLY = process.argv.includes('--check');
+// Deploy without Google credentials: the service runs on the in-memory store.
+// Useful to reserve the hostname and validate Render/Telegram before the
+// service account exists. Never leave a production install in this mode.
+const NO_SHEETS = process.argv.includes('--no-sheets');
 const DEFAULT_URL = 'https://pixie-license.onrender.com';
 
 function loadEnv(file) {
@@ -238,7 +242,7 @@ async function render(env, repo, sheets) {
   ).replace(/\n/g, '\\n');
 
   const envVars = [
-    { key: 'NODE_ENV', value: 'production' },
+    { key: 'NODE_ENV', value: sheets ? 'production' : 'development' },
     { key: 'TRUST_PROXY', value: '1' },
     { key: 'GOOGLE_SHEETS_TAB', value: 'Licenses' },
     { key: 'LEASE_SIGNING_KID', value: 'vendor-2' },
@@ -246,14 +250,18 @@ async function render(env, repo, sheets) {
     { key: 'LEASE_KEY_OVERLAP_UNTIL', value: '2026-12-27T00:00:00Z' },
     { key: 'DEFAULT_MIN_VERSION', value: '664' },
     { key: 'DEFAULT_LEASE_DAYS', value: '10' },
-    { key: 'DEFAULT_ENROLL_OPEN', value: 'true' },
+    { key: 'DEFAULT_ENROLL_OPEN', value: sheets ? 'true' : 'false' },
     { key: 'TELEGRAM_BOT_TOKEN', value: need(env, 'TELEGRAM_BOT_TOKEN') },
     { key: 'TELEGRAM_ADMIN_ID', value: need(env, 'TELEGRAM_ADMIN_ID') },
     { key: 'TELEGRAM_WEBHOOK_SECRET', value: need(env, 'TELEGRAM_WEBHOOK_SECRET') },
     { key: 'LEASE_SIGNING_KEY_PEM', value: pem },
-    { key: 'GOOGLE_SHEETS_ID', value: sheets.spreadsheetId },
-    { key: 'GOOGLE_SERVICE_ACCOUNT_JSON', value: sheets.serviceAccountJson },
   ];
+  if (sheets) {
+    envVars.push({ key: 'GOOGLE_SHEETS_ID', value: sheets.spreadsheetId });
+    envVars.push({ key: 'GOOGLE_SERVICE_ACCOUNT_JSON', value: sheets.serviceAccountJson });
+  } else {
+    log('render: no Google credentials — deploying on the in-memory store');
+  }
 
   const services = await renderApi(key, '/services?limit=100');
   if (!services.ok) throw new Error(`render: list failed (${services.status})`);
@@ -354,14 +362,16 @@ async function telegram(env, apiUrl) {
 
 /* ----------------------------------------------------------------- main */
 
-async function verify(apiUrl) {
+async function verify(apiUrl, expectedStorage) {
   const health = await pollUntil('verify: /healthz', async () => {
     const response = await jsonFetch(`${apiUrl}/healthz`, { timeoutMs: 20_000 });
     return response.ok ? response.body : undefined;
   }, { attempts: 24, delayMs: 5_000 });
 
   if (health.kid !== 'vendor-2') throw new Error(`healthz kid is ${health.kid}, expected vendor-2`);
-  if (health.storage !== 'sheets') throw new Error(`healthz storage is ${health.storage}, expected sheets`);
+  if (health.storage !== expectedStorage) {
+    throw new Error(`healthz storage is ${health.storage}, expected ${expectedStorage}`);
+  }
   log(`verify: healthz ok kid=${health.kid} minVersion=${health.minVersion} storage=${health.storage}`);
 
   const time = await jsonFetch(`${apiUrl}/v1/time`, { timeoutMs: 20_000 });
@@ -382,10 +392,13 @@ async function main() {
     log('generated TELEGRAM_WEBHOOK_SECRET');
   }
 
-  for (const key of [
-    'GITHUB_TOKEN', 'RENDER_API_KEY', 'TELEGRAM_BOT_TOKEN',
-    'TELEGRAM_ADMIN_ID', 'GOOGLE_SHEETS_ID', 'GOOGLE_SERVICE_ACCOUNT_JSON_FILE',
-  ]) need(env, key);
+  const required = [
+    'GITHUB_TOKEN', 'RENDER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_ADMIN_ID',
+  ];
+  if (!NO_SHEETS) {
+    required.push('GOOGLE_SHEETS_ID', 'GOOGLE_SERVICE_ACCOUNT_JSON_FILE');
+  }
+  for (const key of required) need(env, key);
 
   if (!/^\d+$/.test(env.TELEGRAM_ADMIN_ID)) {
     throw new Error('TELEGRAM_ADMIN_ID must be numeric');
@@ -400,18 +413,24 @@ async function main() {
     return;
   }
 
-  const sheets = await preflightSheets(env);
+  const sheets = NO_SHEETS ? null : await preflightSheets(env);
   const repo = await github(env, sheets);
   const service = await render(env, repo, sheets);
   const hook = await telegram(env, service.url);
-  await verify(service.url);
+  await verify(service.url, sheets ? 'sheets' : 'memory');
 
   console.log('');
   console.log('setup complete');
   console.log(`  api      ${service.url}`);
   console.log(`  webhook  ${hook}`);
-  console.log(`  sheets   ${sheets.spreadsheetId}`);
+  console.log(`  sheets   ${sheets ? sheets.spreadsheetId : 'none — in-memory store'}`);
   console.log(`  repo     ${repo.repoUrl}`);
+  if (!sheets) {
+    console.log('');
+    console.log('WARNING: state is in memory. Licences, revocations and settings');
+    console.log('are lost on every restart. Re-run without --no-sheets once the');
+    console.log('Google service account key is in place.');
+  }
   if (service.url !== DEFAULT_URL) {
     console.log('');
     console.log('The APK points at ' + DEFAULT_URL);
