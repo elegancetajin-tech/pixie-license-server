@@ -59,7 +59,7 @@ export function openFirestore({ serviceAccountJson, projectId, databaseId } = {}
         projectId: project,
         credentials,
         ...(databaseId ? { databaseId } : {}),
-        ignoreUndefined: true,
+        ignoreUndefinedProperties: true,
     });
     return { db, projectId: project };
 }
