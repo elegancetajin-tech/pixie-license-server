@@ -43,7 +43,7 @@ license-server/
 │   ├── types.js      shared defaults
 │   └── util.js       ids, hashing, mutex
 ├── scripts/keys.js   vendor keypair generator
-├── test/             58 tests: enrolment, webhook auth, leases, renewal,
+├── test/             69 tests: enrolment, webhook auth, leases, renewal,
 │                     revocation, device binding, admin commands, storage
 ├── .env.example
 └── render.yaml
@@ -401,7 +401,7 @@ cd license-server
 npm test
 ```
 
-58 tests cover:
+69 tests cover:
 
 - non-P-256 and junk keys rejected at enrolment challenge and enrolment
 - pending request created, admin notified, buttons carry the right request id
@@ -424,6 +424,8 @@ npm test
   enrolment is closed
 - minimum version enforced on enrol and renew with 426 + `minVersion`
 - signed time anchor verifies and is refused after its TTL
+- backend selection: Firestore > Sheets > memory, production refuses memory,
+  malformed keys rejected before serving
 - Firestore store: load on boot, write-before-cache, nonce consume + rollback,
   settings and audit across a restart, revocations newest-first, missing
   database explained, invalid document ids rejected
