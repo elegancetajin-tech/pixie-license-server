@@ -161,6 +161,19 @@ store — that is intentional, not a bug.
 
 ---
 
+## 3b. Deploys
+
+This service was created through the Render API, so the GitHub App is not
+installed and a push does **not** trigger a deploy. Use either:
+
+- `node scripts/provision.mjs` — pushes and triggers a deploy, or
+- Render dashboard → the service → **Manual Deploy → Deploy latest commit**.
+
+The live deploy's commit is visible in the dashboard and in
+`GET /v1/services/<id>/deploys`; `/healthz` does not expose it.
+
+---
+
 ## 4. Verify the service
 
 Replace the host if Render assigned a different one.
