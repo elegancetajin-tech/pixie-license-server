@@ -110,7 +110,7 @@ export function createApp(deps) {
         prevKids: config.signing.prevKids,
         overlapUntil: config.signing.overlapUntil ?? null,
         minVersion: store.settings().minVersion,
-        storage: config.sheets.spreadsheetId ? 'sheets' : 'memory',
+        storage: config.storage ?? (config.sheets.spreadsheetId ? 'sheets' : 'memory'),
     }));
     /* --------------------------------------------------------- server time */
     app.get('/v1/time', pollLimit, async (_req, res) => {

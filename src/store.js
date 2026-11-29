@@ -1,6 +1,7 @@
+import { FirestoreStore, openFirestore } from './firestore.js';
 import { GoogleSheetsApi } from './sheets.js';
-import { DEFAULT_SETTINGS, } from './types.js';
-import { Mutex, newAuditId } from './util.js';
+import { MemoryStore } from './memory-store.js';
+import { newAuditId } from './util.js';
 const LICENSE_HEADER = [
     'licenseId', 'fingerprint', 'publicKey', 'status', 'issuedAt', 'expiresAt',
     'lastRenewAt', 'label', 'appVersion', 'replacedFrom', 'notes', 'leaseJws',
@@ -22,90 +23,6 @@ const optional = (value) => {
     const out = text(value);
     return out === '' ? undefined : out;
 };
-export class MemoryStore {
-    licenses = new Map();
-    requests = new Map();
-    nonces = new Map();
-    audits = [];
-    revocations = [];
-    current;
-    nonceLock = new Mutex();
-    constructor(settings = DEFAULT_SETTINGS) {
-        this.current = { ...settings };
-    }
-    async init() { }
-    async getRequest(requestId) {
-        return this.requests.get(requestId);
-    }
-    async findPendingByFingerprint(fingerprint) {
-        return [...this.requests.values()]
-            .filter((request) => request.fingerprint === fingerprint && request.status === 'pending')
-            .sort((a, b) => b.createdAt - a.createdAt)[0];
-    }
-    async putRequest(request) {
-        this.requests.set(request.requestId, request);
-    }
-    async listRequests(status) {
-        return [...this.requests.values()]
-            .filter((request) => !status || request.status === status)
-            .sort((a, b) => b.createdAt - a.createdAt);
-    }
-    async getLicense(licenseId) {
-        return this.licenses.get(licenseId);
-    }
-    async findLicenseByFingerprint(fingerprint) {
-        return [...this.licenses.values()].find((license) => license.fingerprint === fingerprint);
-    }
-    async putLicense(license) {
-        this.licenses.set(license.licenseId, license);
-    }
-    async listLicenses() {
-        return [...this.licenses.values()].sort((a, b) => b.issuedAt - a.issuedAt);
-    }
-    async putNonce(nonce) {
-        this.nonces.set(nonce.value, nonce);
-    }
-    async takeNonce(value, purpose, binding, now) {
-        return this.nonceLock.run(() => this.consumeNonce(value, purpose, binding, now));
-    }
-    /** Check-and-mark inside the nonce lock. Overridden to persist the mark. */
-    async consumeNonce(value, purpose, binding, now) {
-        const nonce = this.nonces.get(value);
-        if (!nonce)
-            return undefined;
-        if (nonce.usedAt)
-            return undefined;
-        if (nonce.purpose !== purpose)
-            return undefined;
-        if (nonce.binding !== binding)
-            return undefined;
-        if (nonce.expiresAt < now)
-            return undefined;
-        nonce.usedAt = now;
-        return nonce;
-    }
-    settings() {
-        return { ...this.current };
-    }
-    async updateSettings(patch) {
-        this.current = { ...this.current, ...patch };
-        return this.settings();
-    }
-    async audit(entry) {
-        this.audits.push(entry);
-        if (this.audits.length > 5000)
-            this.audits.splice(0, this.audits.length - 5000);
-    }
-    async listAudit(limit) {
-        return this.audits.slice(-limit).reverse();
-    }
-    async addRevocation(revocation) {
-        this.revocations.push(revocation);
-    }
-    async listRevocations() {
-        return [...this.revocations].reverse();
-    }
-}
 function licenseRow(license) {
     return [
         license.licenseId, license.fingerprint, license.publicKey, license.status,
@@ -356,6 +273,12 @@ export class SheetsStore extends MemoryStore {
     }
 }
 export async function createStore(config) {
+    if (config.firestore?.serviceAccountJson) {
+        const { db, projectId } = openFirestore(config.firestore);
+        const store = new FirestoreStore(config.settings, db, projectId);
+        await store.init();
+        return store;
+    }
     if (config.sheets.spreadsheetId && config.sheets.serviceAccountJson) {
         const api = new GoogleSheetsApi(config.sheets.spreadsheetId, config.sheets.serviceAccountJson);
         const store = new SheetsStore(config.settings, api, config.sheets.tab);
@@ -366,4 +289,4 @@ export async function createStore(config) {
     await store.init();
     return store;
 }
-export { newAuditId };
+export { MemoryStore, newAuditId };

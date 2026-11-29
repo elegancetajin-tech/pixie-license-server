@@ -11,8 +11,6 @@ services:
         value: production
       - key: TRUST_PROXY
         value: "1"
-      - key: GOOGLE_SHEETS_TAB
-        value: Licenses
       - key: LEASE_SIGNING_KID
         value: vendor-2
       - key: LEASE_PREV_KIDS
@@ -33,7 +31,7 @@ services:
         sync: false
       - key: LEASE_SIGNING_KEY_PEM
         sync: false
-      - key: GOOGLE_SHEETS_ID
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
-      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+      - key: FIREBASE_PROJECT_ID
         sync: false

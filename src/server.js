@@ -17,7 +17,8 @@ const app = createApp({ config, store, telegram, signer });
 const server = app.listen(config.port, () => {
     console.log(`licence server on :${config.port} kid=${signer.kid} ` +
         `prev=${config.signing.prevKids.join(',') || '-'} ` +
-        `overlapUntil=${config.signing.overlapUntil ?? '-'} env=${config.env}`);
+        `overlapUntil=${config.signing.overlapUntil ?? '-'} ` +
+        `storage=${config.storage} env=${config.env}`);
 });
 for (const signal of ['SIGTERM', 'SIGINT']) {
     process.on(signal, () => {

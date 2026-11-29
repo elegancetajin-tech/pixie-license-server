@@ -10,11 +10,12 @@ so do not regenerate the signing key unless you also rebuild the APK.
 
 ## Fast path: one command
 
-Everything below section 3 is automated by `scripts/provision.mjs`. It creates
-the Sheet tabs, pushes the repo, creates the Render service with all env vars,
-waits for the first deploy, registers the webhook, and verifies the endpoints.
+Everything below section 3 is automated by `scripts/provision.mjs`. It opens
+the Firestore database with the downloaded key, pushes the repo, creates the
+Render service with all env vars, waits for the first deploy, registers the
+webhook, and verifies the endpoints.
 
-You supply six values that only an account holder can obtain:
+You supply five values that only an account holder can obtain:
 
 ```bash
 cp license-server/.pixie-setup.env.example ~/.pixie-setup.env
@@ -29,8 +30,7 @@ cd license-server && node scripts/provision.mjs
 | `RENDER_API_KEY` | <https://dashboard.render.com/u/settings#api-keys> |
 | `TELEGRAM_BOT_TOKEN` | @BotFather → `/newbot` |
 | `TELEGRAM_ADMIN_ID` | @userinfobot → `Id` |
-| `GOOGLE_SHEETS_ID` | the id in the spreadsheet URL |
-| `GOOGLE_SERVICE_ACCOUNT_JSON_FILE` | absolute path to the downloaded key |
+| `FIREBASE_SERVICE_ACCOUNT_JSON_FILE` | absolute path to the Firebase key; empty auto-detects the newest `service_account` JSON in `~/Downloads` |
 
 Validate the file without touching anything:
 
@@ -79,24 +79,27 @@ Do not add the bot to a group. It only needs the admin DM.
 
 ---
 
-## 2. Google Sheets
+## 2. Firestore
 
-1. Go to <https://console.cloud.google.com>, create a project (or reuse one).
-2. **APIs & Services → Library → Google Sheets API → Enable**.
-3. **IAM & Admin → Service Accounts → Create service account**. No roles needed.
-4. Open the account → **Keys → Add key → Create new key → JSON**. Download it.
-   This file is `GOOGLE_SERVICE_ACCOUNT_JSON`.
-5. Create a spreadsheet at <https://sheets.new>. Copy the id from the URL:
+1. <https://console.firebase.google.com> → **Add project**. Analytics off is
+   fine. The project id is permanent; it appears in every key and in logs.
+2. **Build → Firestore Database → Create database**. Pick a location (it cannot
+   be changed later), **Native mode**, start in production mode. The Admin SDK
+   bypasses security rules, so no rules edits are needed.
+3. **Project settings → Service accounts → Generate new private key**. The
+   console downloads a `type: service_account` JSON containing `project_id`,
+   `client_email` and `private_key`.
+4. Leave the file in `~/Downloads` and let the provisioner find it, or set
+   `FIREBASE_SERVICE_ACCOUNT_JSON_FILE` to its absolute path.
 
-```
-https://docs.google.com/spreadsheets/d/THIS_PART_IS_THE_ID/edit
-```
+There is nothing to create by hand: collections appear on first write, and the
+schema is in the README. If the database does not exist, boot fails with the
+console URL rather than a raw gRPC error.
 
-6. In the spreadsheet, **Share**, paste the service account `client_email`
-   (`something@project.iam.gserviceaccount.com`), role **Editor**, send.
-
-The service creates the six tabs and headers on first boot. Do not create them
-by hand unless you match the headers exactly; the schema is in the README.
+Legacy Sheets backend: enable the Sheets API in a Google Cloud project, create
+a service account, download its JSON, create a spreadsheet, and share it with
+the `client_email` as **Editor**. Set `GOOGLE_SHEETS_ID` and
+`GOOGLE_SERVICE_ACCOUNT_JSON` instead; the service creates the tabs on boot.
 
 ---
 
@@ -123,7 +126,6 @@ by hand unless you match the headers exactly; the schema is in the README.
 |---|---|
 | `NODE_ENV` | `production` |
 | `TRUST_PROXY` | `1` |
-| `GOOGLE_SHEETS_TAB` | `Licenses` |
 | `LEASE_SIGNING_KID` | `vendor-2` |
 | `LEASE_PREV_KIDS` | `vendor-1` |
 | `LEASE_KEY_OVERLAP_UNTIL` | `2026-12-27T00:00:00Z` |
@@ -134,8 +136,8 @@ by hand unless you match the headers exactly; the schema is in the README.
 | `TELEGRAM_ADMIN_ID` | numeric id from step 1 |
 | `TELEGRAM_WEBHOOK_SECRET` | hex string from step 1 |
 | `LEASE_SIGNING_KEY_PEM` | one-line PEM, command below |
-| `GOOGLE_SHEETS_ID` | spreadsheet id from step 2 |
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | whole JSON file, one line or pretty-printed |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | whole JSON file, one line or pretty-printed |
+| `FIREBASE_PROJECT_ID` | optional; defaults to `project_id` in the key |
 
 `PORT` is injected by Render; do not set it.
 
@@ -151,11 +153,11 @@ node -e 'const fs=require("fs");process.stdout.write(fs.readFileSync("vendor-2-p
 
 Paste into `LEASE_SIGNING_KEY_PEM`. The service accepts real newlines too.
 
-The Google JSON can be pasted exactly as downloaded; JSON whitespace is fine.
+The Firebase JSON can be pasted exactly as downloaded; JSON whitespace is fine.
 
 **If production starts and exits**, the log names the missing variable. The
-config refuses to boot in production without all six secrets — that is
-intentional, not a bug.
+config refuses to boot in production without all five secrets and a durable
+store — that is intentional, not a bug.
 
 ---
 
@@ -177,11 +179,12 @@ Expected:
   "prevKids": ["vendor-1"],
   "overlapUntil": "2026-12-27T00:00:00Z",
   "minVersion": 664,
-  "storage": "sheets"
+  "storage": "firestore"
 }
 ```
 
-`storage` must be `sheets`. `kid` must be `vendor-2`. If `kid` is `vendor-1`,
+`storage` must be `firestore` (or `sheets` on the legacy backend, `memory` only
+before the key is in place). `kid` must be `vendor-2`. If `kid` is `vendor-1`,
 the env var did not apply.
 
 ```bash
@@ -268,12 +271,12 @@ Run these once, in order.
 
 | check | how | expected |
 |---|---|---|
-| server alive | `GET /healthz` | `ok: true`, `kid: vendor-2`, `storage: sheets` |
+| server alive | `GET /healthz` | `ok: true`, `kid: vendor-2`, `storage: firestore` |
 | signed time | `GET /v1/time` | `anchor` present, `expiresIn: 300` |
 | bot auth | send `/help` from admin | command list |
 | non-admin blocked | send `/help` from another account | no reply |
 | enrol | install, Request access | bot message with Approve/Reject |
-| approve | tap Approve | app opens; `Licenses` row active |
+| approve | tap Approve | app opens; `licenses/<id>` document `active` |
 | poll token | `GET /v1/lease/<id>` without `x-poll-token` | 401 |
 | minimum version | `POST /v1/enroll` with `appVersionCode: 1` | 426 with `minVersion: 664` |
 | renewal | wait until ≤4 days left, or revoke then re-approve a test device | new `leaseJws`, `lastRenewAt` updates |
@@ -325,7 +328,7 @@ Keep offline, never in the repo or the APK:
 | `vendor-2-private-key.pem` | signs leases | cannot issue new leases; must rotate and ship a new APK |
 | `vendor-private-key.pem` | previous key, `vendor-1` | cannot sign old-kid leases after rotation |
 | `pixie-release.jks` + `storepass.txt` | signs APKs | cannot update installed apps in place |
-| Google service account JSON | Sheets access | create a new key, no user impact |
+| Firebase service account JSON | Firestore access | generate a new key in the console, no user impact |
 | Telegram bot token | bot control | revoke with BotFather, issue a new token |
 
 Backup copy: `~/Backups/pixieBDSm-6.6.4-2026-11-28/keys/` (mode 0600).
@@ -341,10 +344,11 @@ key”. Do not rotate while the current APK is the only build in the field.
 |---|---|---|
 | Render deploy exits at boot | missing production secret | read log; set the named variable |
 | `/healthz` 502 | service still building or sleeping | wait, retry |
-| `/healthz` `storage: memory` | Sheets vars empty | set both; production should have refused |
+| `/healthz` `storage: memory` | no storage key set | set `FIREBASE_SERVICE_ACCOUNT_JSON`; production should have refused |
 | bot silent | webhook not set, wrong secret, wrong admin id | `getWebhookInfo`; re-run step 5 |
 | webhook 401 in logs | `secret_token` mismatch | re-register with the exact env value |
-| `Sheets init failed` | spreadsheet not shared | share with `client_email` as Editor |
+| `no (default) database in project` | Firestore not created | create the database in the Firebase console, then redeploy |
+| `firestore: … refused the service account` | Firestore API disabled or wrong project | enable the Cloud Firestore API for the key's project |
 | app says network unavailable | URL wrong, service down, cold start | open the URL in a browser; retry |
 | app says update required | server `minVersion` above 664 | ship a newer APK or lower `/set minVersion` |
 | approve does nothing | request already decided or expired in memory | `/pending`; have the device request again |
@@ -355,8 +359,8 @@ key”. Do not rotate while the current APK is the only build in the field.
 
 ## 11. Local dry run (optional)
 
-Without Telegram or Sheets the server runs on the memory store; good for
-checking the wire format, not for real approvals.
+Without Telegram or a storage key the server runs on the memory store; good
+for checking the wire format, not for real approvals.
 
 ```bash
 cd license-server

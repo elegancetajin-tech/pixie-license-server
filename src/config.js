@@ -13,6 +13,9 @@ const EnvSchema = z.object({
     GOOGLE_SHEETS_ID: z.string().default(''),
     GOOGLE_SERVICE_ACCOUNT_JSON: z.string().default(''),
     GOOGLE_SHEETS_TAB: z.string().default('Licenses'),
+    FIREBASE_SERVICE_ACCOUNT_JSON: z.string().default(''),
+    FIREBASE_PROJECT_ID: z.string().default(''),
+    FIREBASE_DATABASE_ID: z.string().default(''),
     DEFAULT_LEASE_DAYS: z.coerce.number().int().min(1).max(30).default(10),
     DEFAULT_MIN_VERSION: z.coerce.number().int().min(0).default(664),
     DEFAULT_ENROLL_OPEN: z.enum(['true', 'false']).default('true'),
@@ -24,15 +27,22 @@ function normalizePem(raw) {
 }
 export function loadConfig(source = process.env) {
     const env = EnvSchema.parse(source);
+    const hasFirestore = Boolean(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+    const hasSheets = Boolean(env.GOOGLE_SHEETS_ID && env.GOOGLE_SERVICE_ACCOUNT_JSON);
+    if (Boolean(env.GOOGLE_SHEETS_ID) !== Boolean(env.GOOGLE_SERVICE_ACCOUNT_JSON)) {
+        throw new Error('GOOGLE_SHEETS_ID and GOOGLE_SERVICE_ACCOUNT_JSON must be set together');
+    }
+    const storage = hasFirestore ? 'firestore' : hasSheets ? 'sheets' : 'memory';
     if (env.NODE_ENV === 'production') {
         const missing = [
             ['TELEGRAM_BOT_TOKEN', env.TELEGRAM_BOT_TOKEN],
             ['TELEGRAM_ADMIN_ID', env.TELEGRAM_ADMIN_ID],
             ['TELEGRAM_WEBHOOK_SECRET', env.TELEGRAM_WEBHOOK_SECRET],
             ['LEASE_SIGNING_KEY_PEM', env.LEASE_SIGNING_KEY_PEM],
-            ['GOOGLE_SHEETS_ID', env.GOOGLE_SHEETS_ID],
-            ['GOOGLE_SERVICE_ACCOUNT_JSON', env.GOOGLE_SERVICE_ACCOUNT_JSON],
         ].filter(([, value]) => !value).map(([name]) => name);
+        if (storage === 'memory') {
+            missing.push('FIREBASE_SERVICE_ACCOUNT_JSON (or GOOGLE_SHEETS_ID + GOOGLE_SERVICE_ACCOUNT_JSON)');
+        }
         if (missing.length) {
             throw new Error(`missing required secrets: ${missing.join(', ')}`);
         }
@@ -73,6 +83,12 @@ export function loadConfig(source = process.env) {
             serviceAccountJson: env.GOOGLE_SERVICE_ACCOUNT_JSON,
             tab: env.GOOGLE_SHEETS_TAB,
         },
+        firestore: {
+            serviceAccountJson: env.FIREBASE_SERVICE_ACCOUNT_JSON,
+            projectId: env.FIREBASE_PROJECT_ID || undefined,
+            databaseId: env.FIREBASE_DATABASE_ID || undefined,
+        },
+        storage,
         trustProxy: env.TRUST_PROXY === '1',
         settings: {
             leaseDays: env.DEFAULT_LEASE_DAYS,

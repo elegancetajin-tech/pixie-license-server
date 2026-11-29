@@ -5,3 +5,4 @@ vendor-*-private-key.pem
 .env
 .pixie-setup.env
 *.log
+.DS_Store

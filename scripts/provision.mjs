@@ -3,7 +3,7 @@
  * One-command provisioning for the pixieBDSm licence service.
  *
  * Reads ~/.pixie-setup.env (mode 0600), then:
- *   1. checks the Google Sheet and creates the tabs
+ *   1. opens the Firestore database (or the legacy Google Sheet)
  *   2. creates/pushes the GitHub repo
  *   3. creates or updates the Render web service and its env vars
  *   4. waits for /healthz
@@ -32,10 +32,10 @@ const ENV_FILE = process.env.PIXIE_SETUP_ENV
   : path.join(os.homedir(), '.pixie-setup.env');
 
 const CHECK_ONLY = process.argv.includes('--check');
-// Deploy without Google credentials: the service runs on the in-memory store.
+// Deploy without a durable store: the service runs in memory.
 // Useful to reserve the hostname and validate Render/Telegram before the
 // service account exists. Never leave a production install in this mode.
-const NO_SHEETS = process.argv.includes('--no-sheets');
+const NO_SHEETS = process.argv.includes('--no-sheets') || process.argv.includes('--memory');
 const DEFAULT_URL = 'https://pixie-license.onrender.com';
 
 function loadEnv(file) {
@@ -114,7 +114,7 @@ async function pollUntil(label, fn, { attempts = 120, delayMs = 5_000 } = {}) {
   throw new Error(`${label} timed out${last ? `: ${last}` : ''}`);
 }
 
-/* --------------------------------------------------------------- google */
+/* --------------------------------------------------------------- storage */
 
 /**
  * Newest service-account key sitting in the download folder. The console
@@ -146,28 +146,58 @@ function findDownloadedKey() {
   return null;
 }
 
-async function preflightSheets(env) {
-  const spreadsheetId = need(env, 'GOOGLE_SHEETS_ID');
-  let keyPath = (env.GOOGLE_SERVICE_ACCOUNT_JSON_FILE || '').trim();
-  if (!keyPath) {
-    keyPath = findDownloadedKey() ?? '';
-    if (keyPath) log(`sheets: using ${keyPath}`);
-  }
-  if (!keyPath) {
-    throw new Error('no service account key: set GOOGLE_SERVICE_ACCOUNT_JSON_FILE or download one to ~/Downloads');
-  }
-  if (!fs.existsSync(keyPath)) {
-    throw new Error(`GOOGLE_SERVICE_ACCOUNT_JSON_FILE does not exist: ${keyPath}`);
-  }
-  const serviceAccountJson = fs.readFileSync(keyPath, 'utf8');
+function readKey(file) {
+  const serviceAccountJson = fs.readFileSync(file, 'utf8');
   let parsed;
   try { parsed = JSON.parse(serviceAccountJson); } catch {
-    throw new Error('service account file is not valid JSON');
+    throw new Error(`service account file is not valid JSON: ${file}`);
   }
-  if (!parsed.client_email) throw new Error('service account JSON has no client_email');
+  if (!parsed.client_email || !parsed.private_key) {
+    throw new Error(`service account file is missing client_email or private_key: ${file}`);
+  }
+  return { serviceAccountJson, parsed };
+}
 
-  log(`sheets: opening spreadsheet as ${parsed.client_email}`);
+/**
+ * Firestore when a key is present, Sheets when a spreadsheet id is set.
+ * The database is opened here so a wrong key or a missing database fails
+ * before anything is deployed.
+ */
+async function preflightStorage(env) {
+  let keyPath = (env.FIREBASE_SERVICE_ACCOUNT_JSON_FILE || '').trim();
+  if (!keyPath) keyPath = findDownloadedKey() ?? '';
+  if (keyPath) {
+    if (!fs.existsSync(keyPath)) throw new Error(`service account file does not exist: ${keyPath}`);
+    log(`storage: firestore, key ${keyPath}`);
+    const { serviceAccountJson, parsed } = readKey(keyPath);
+    const store = await createStore({
+      firestore: { serviceAccountJson, projectId: env.FIREBASE_PROJECT_ID || undefined },
+      sheets: {},
+      settings: { leaseDays: 10, enrollOpen: true, minVersion: 664 },
+    });
+    await store.init();
+    log(`storage: project ${parsed.project_id} opened as ${parsed.client_email}`);
+    return {
+      kind: 'firestore',
+      serviceAccountJson,
+      clientEmail: parsed.client_email,
+      projectId: parsed.project_id,
+    };
+  }
+
+  const spreadsheetId = (env.GOOGLE_SHEETS_ID || '').trim();
+  if (!spreadsheetId) {
+    throw new Error(
+      'no storage configured: put a Firebase service account key in ~/Downloads\n'
+      + 'or set FIREBASE_SERVICE_ACCOUNT_JSON_FILE, or set GOOGLE_SHEETS_ID for Sheets',
+    );
+  }
+  const sheetKeyPath = (env.GOOGLE_SERVICE_ACCOUNT_JSON_FILE || '').trim();
+  if (!sheetKeyPath) throw new Error('GOOGLE_SERVICE_ACCOUNT_JSON_FILE is empty');
+  const { serviceAccountJson, parsed } = readKey(sheetKeyPath);
+  log(`storage: sheets ${spreadsheetId} as ${parsed.client_email}`);
   const store = await createStore({
+    firestore: {},
     sheets: { spreadsheetId, serviceAccountJson, tab: 'Licenses' },
     settings: { leaseDays: 10, enrollOpen: true, minVersion: 664 },
   });
@@ -184,13 +214,13 @@ async function preflightSheets(env) {
     }
     throw new Error(`sheets init failed: ${message}`);
   }
-  log('sheets: tabs ready (Licenses, Requests, Nonces, Settings, Audit, Revocations)');
-  return { spreadsheetId, serviceAccountJson, clientEmail: parsed.client_email };
+  log('storage: sheets tabs ready');
+  return { kind: 'sheets', serviceAccountJson, clientEmail: parsed.client_email, spreadsheetId };
 }
 
 /* --------------------------------------------------------------- github */
 
-async function github(env, sheets) {
+async function github(env) {
   const token = need(env, 'GITHUB_TOKEN');
   const repoName = (env.GITHUB_REPO || 'pixie-license-server').trim();
   const api = (suffix, options = {}) => jsonFetch(`https://api.github.com${suffix}`, {
@@ -272,7 +302,7 @@ async function renderApi(key, suffix, options = {}) {
   });
 }
 
-async function render(env, repo, sheets) {
+async function render(env, repo, storage) {
   const key = need(env, 'RENDER_API_KEY');
   const serviceName = (env.RENDER_SERVICE_NAME || 'pixie-license').trim();
   const region = (env.RENDER_REGION || 'oregon').trim();
@@ -291,25 +321,28 @@ async function render(env, repo, sheets) {
   ).replace(/\n/g, '\\n');
 
   const envVars = [
-    { key: 'NODE_ENV', value: sheets ? 'production' : 'development' },
+    { key: 'NODE_ENV', value: storage ? 'production' : 'development' },
     { key: 'TRUST_PROXY', value: '1' },
-    { key: 'GOOGLE_SHEETS_TAB', value: 'Licenses' },
     { key: 'LEASE_SIGNING_KID', value: 'vendor-2' },
     { key: 'LEASE_PREV_KIDS', value: 'vendor-1' },
     { key: 'LEASE_KEY_OVERLAP_UNTIL', value: '2026-12-27T00:00:00Z' },
     { key: 'DEFAULT_MIN_VERSION', value: '664' },
     { key: 'DEFAULT_LEASE_DAYS', value: '10' },
-    { key: 'DEFAULT_ENROLL_OPEN', value: sheets ? 'true' : 'false' },
+    { key: 'DEFAULT_ENROLL_OPEN', value: storage ? 'true' : 'false' },
     { key: 'TELEGRAM_BOT_TOKEN', value: need(env, 'TELEGRAM_BOT_TOKEN') },
     { key: 'TELEGRAM_ADMIN_ID', value: need(env, 'TELEGRAM_ADMIN_ID') },
     { key: 'TELEGRAM_WEBHOOK_SECRET', value: need(env, 'TELEGRAM_WEBHOOK_SECRET') },
     { key: 'LEASE_SIGNING_KEY_PEM', value: pem },
   ];
-  if (sheets) {
-    envVars.push({ key: 'GOOGLE_SHEETS_ID', value: sheets.spreadsheetId });
-    envVars.push({ key: 'GOOGLE_SERVICE_ACCOUNT_JSON', value: sheets.serviceAccountJson });
+  if (storage?.kind === 'firestore') {
+    envVars.push({ key: 'FIREBASE_SERVICE_ACCOUNT_JSON', value: storage.serviceAccountJson });
+    if (env.FIREBASE_PROJECT_ID) envVars.push({ key: 'FIREBASE_PROJECT_ID', value: env.FIREBASE_PROJECT_ID });
+    if (env.FIREBASE_DATABASE_ID) envVars.push({ key: 'FIREBASE_DATABASE_ID', value: env.FIREBASE_DATABASE_ID });
+  } else if (storage?.kind === 'sheets') {
+    envVars.push({ key: 'GOOGLE_SHEETS_ID', value: storage.spreadsheetId });
+    envVars.push({ key: 'GOOGLE_SERVICE_ACCOUNT_JSON', value: storage.serviceAccountJson });
   } else {
-    log('render: no Google credentials — deploying on the in-memory store');
+    log('render: no durable storage — deploying on the in-memory store');
   }
 
   const services = await renderApi(key, '/services?limit=100');
@@ -441,13 +474,9 @@ async function main() {
     log('generated TELEGRAM_WEBHOOK_SECRET');
   }
 
-  const required = [
-    'GITHUB_TOKEN', 'RENDER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_ADMIN_ID',
-  ];
-  if (!NO_SHEETS) {
-    required.push('GOOGLE_SHEETS_ID', 'GOOGLE_SERVICE_ACCOUNT_JSON_FILE');
+  for (const key of ['GITHUB_TOKEN', 'RENDER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_ADMIN_ID']) {
+    need(env, key);
   }
-  for (const key of required) need(env, key);
 
   if (!/^\d+$/.test(env.TELEGRAM_ADMIN_ID)) {
     throw new Error('TELEGRAM_ADMIN_ID must be numeric');
@@ -458,27 +487,30 @@ async function main() {
 
   log(`config: ${ENV_FILE}`);
   if (CHECK_ONLY) {
-    log('check: fields present; not deploying');
+    const keyPath = (env.FIREBASE_SERVICE_ACCOUNT_JSON_FILE || '').trim() || findDownloadedKey();
+    const storage = keyPath ? 'firestore' : (env.GOOGLE_SHEETS_ID ? 'sheets' : 'memory');
+    log(`check: fields present; storage would be ${storage}; not deploying`);
+    if (storage === 'firestore') log(`check: key ${keyPath}`);
     return;
   }
 
-  const sheets = NO_SHEETS ? null : await preflightSheets(env);
-  const repo = await github(env, sheets);
-  const service = await render(env, repo, sheets);
+  const storage = NO_SHEETS ? null : await preflightStorage(env);
+  const repo = await github(env);
+  const service = await render(env, repo, storage);
   const hook = await telegram(env, service.url);
-  await verify(service.url, sheets ? 'sheets' : 'memory');
+  await verify(service.url, storage?.kind ?? 'memory');
 
   console.log('');
   console.log('setup complete');
   console.log(`  api      ${service.url}`);
   console.log(`  webhook  ${hook}`);
-  console.log(`  sheets   ${sheets ? sheets.spreadsheetId : 'none — in-memory store'}`);
+  console.log(`  storage  ${storage ? `${storage.kind}${storage.projectId ? ` (${storage.projectId})` : ''}` : 'memory'}`);
   console.log(`  repo     ${repo.repoUrl}`);
-  if (!sheets) {
+  if (!storage) {
     console.log('');
     console.log('WARNING: state is in memory. Licences, revocations and settings');
-    console.log('are lost on every restart. Re-run without --no-sheets once the');
-    console.log('Google service account key is in place.');
+    console.log('are lost on every restart. Re-run once the service account key');
+    console.log('is in place.');
   }
   if (service.url !== DEFAULT_URL) {
     console.log('');

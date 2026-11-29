@@ -3,7 +3,7 @@
 Hybrid licensing for the sideloaded `com.zalexdev.pixiebdsm` APK.
 
 The app gets a ten-day ES256 lease bound to a P-256 key that lives in Android
-Keystore. Approval happens once, in Telegram. Records live in Google Sheets.
+Keystore. Approval happens once, in Telegram. Records live in Firestore.
 The APK carries only the vendor public keys, so it can verify a lease but never
 mint one.
 
@@ -22,7 +22,7 @@ mint one.
                                                   │
                                                   ▼
                                           ┌──────────────────┐
-                                          │  Google Sheets   │
+                                          │  Firestore       │
                                           └──────────────────┘
 ```
 
@@ -35,14 +35,16 @@ license-server/
 │   ├── config.js     env parsing, production secret checks
 │   ├── crypto.js     fingerprint, device signature check, ES256 signer
 │   ├── server.js     process entry
-│   ├── sheets.js     Sheets API wrapper, retries, tab creation
-│   ├── store.js      memory cache + Sheets persistence
+│   ├── firestore.js  Firestore client, load-on-boot, write-through store
+│   ├── sheets.js     legacy Sheets API wrapper
+│   ├── memory-store.js  in-memory store the durable backends extend
+│   ├── store.js      backend selection (Firestore / Sheets / memory)
 │   ├── telegram.js   Bot API client (and a null client for tests)
 │   ├── types.js      shared defaults
 │   └── util.js       ids, hashing, mutex
 ├── scripts/keys.js   vendor keypair generator
-├── test/             45 tests: enrolment, webhook auth, leases, renewal,
-│                     revocation, device binding, admin commands, Sheets
+├── test/             58 tests: enrolment, webhook auth, leases, renewal,
+│                     revocation, device binding, admin commands, storage
 ├── .env.example
 └── render.yaml
 ```
@@ -108,23 +110,33 @@ against the local Keystore key. Copying the lease file to another phone fails
 the fingerprint check. Copying it to another install with the same Keystore key
 is the same device as far as the system can tell.
 
-## Sheets schema
+## Storage
 
-The service creates the tabs and headers on first boot. Header order is fixed;
-rows are mapped by header name, so adding a column at the end is safe.
+Firestore is the default. `FIREBASE_SERVICE_ACCOUNT_JSON` present selects it;
+`GOOGLE_SHEETS_ID` + `GOOGLE_SERVICE_ACCOUNT_JSON` selects the legacy Sheets
+backend; neither runs on the in-memory store, which loses everything on
+restart.
 
-| tab | columns |
-|---|---|
-| `Licenses` | `licenseId`, `fingerprint`, `publicKey`, `status`, `issuedAt`, `expiresAt`, `lastRenewAt`, `label`, `appVersion`, `replacedFrom`, `notes`, `leaseJws` |
-| `Requests` | `requestId`, `fingerprint`, `publicKey`, `pollTokenHash`, `status`, `createdAt`, `decidedAt`, `decidedBy`, `licenseId`, `label`, `appVersion`, `reason` |
-| `Nonces` | `value`, `purpose`, `binding`, `expiresAt`, `createdAt`, `usedAt` |
-| `Settings` | `key`, `value`, `updatedAt` |
-| `Audit` | `id`, `ts`, `actor`, `action`, `target`, `detail` |
-| `Revocations` | `licenseId`, `fingerprint`, `reason`, `at`, `actor` |
+| collection | document id | fields |
+|---|---|---|
+| `licenses` | `licenseId` | `fingerprint`, `publicKey`, `status`, `issuedAt`, `expiresAt`, `lastRenewAt`, `label`, `appVersion`, `replacedFrom`, `notes`, `leaseJws` |
+| `requests` | `requestId` | `fingerprint`, `publicKey`, `pollTokenHash`, `status`, `createdAt`, `decidedAt`, `decidedBy`, `licenseId`, `label`, `appVersion`, `reason` |
+| `nonces` | `value` | `purpose`, `binding`, `expiresAt`, `createdAt`, `usedAt` |
+| `settings` | `state` | `leaseDays`, `minVersion`, `enrollOpen`, `updatedAt` |
+| `audit` | auto | `id`, `ts`, `actor`, `action`, `target`, `detail` |
+| `revocations` | auto | `licenseId`, `fingerprint`, `reason`, `at`, `actor` |
 
-Writes are serialised through a mutex and retried on 429/5xx with backoff. The
-durable row is written before the memory cache is updated, so a crash cannot
-leave the cache ahead of Sheets.
+Collections are created on first write; there is no migration step. Licences,
+requests and nonces are loaded once at boot into the process cache. Every
+mutation writes to Firestore first and only then updates the cache, so a failed
+write cannot leave the process believing a licence exists when the database does
+not. Audit and revocation reads query Firestore directly, so they survive a
+restart. Expired nonces are pruned at boot (Firestore TTL policies need a
+billing account; the code does the cleanup itself).
+
+Sheets remains available with the same contract and the same write-before-cache
+rule; the tabs and headers are created on first boot and rows are mapped by
+header name.
 
 ## Setup
 
@@ -139,7 +151,7 @@ npm run keys -- --kid vendor-2 --out vendor-2-private-key.pem
 That prints:
 
 - `LEASE_SIGNING_KEY_PEM` — put in Render secrets only. Never in the APK,
-  never in Telegram, never in Sheets.
+  never in Telegram, never in the database.
 - the `kid` and SPKI base64 — goes into `LeaseVerifier.KIDS` in the APK.
 - `key_fingerprint` — for your records.
 
@@ -167,17 +179,25 @@ The service rejects any update whose `x-telegram-bot-api-secret-token` header
 does not match, and any callback or command from a user id other than the
 admin.
 
-### 3. Google Sheets
+### 3. Firestore
 
-1. Create a spreadsheet.
-2. Create a service account in Google Cloud, enable the Sheets API, download
-   the JSON key.
-3. Share the spreadsheet with the service account `client_email` as **Editor**.
-4. Set `GOOGLE_SHEETS_ID` and paste the JSON as one line in
-   `GOOGLE_SERVICE_ACCOUNT_JSON`.
+1. <https://console.firebase.google.com> → **Add project**.
+2. **Build → Firestore Database → Create database**, location permanent,
+   **Native mode**, production rules (the Admin SDK bypasses rules anyway).
+3. **Project settings → Service accounts → Generate new private key**. A
+   `type: service_account` JSON downloads.
+4. Paste the whole JSON as one line into `FIREBASE_SERVICE_ACCOUNT_JSON`. The
+   project id comes from the key; `FIREBASE_PROJECT_ID` only overrides it.
 
-If Sheets is not configured the service still runs, with memory as the only
-record — fine for a smoke test, wrong for production.
+The Admin SDK needs no rules changes and no per-document setup. If the key's
+service account lacks access, the server names the missing Firestore API and
+the console URL on boot instead of printing a raw gRPC error.
+
+Legacy: set `GOOGLE_SHEETS_ID` and `GOOGLE_SERVICE_ACCOUNT_JSON` instead, and
+share the spreadsheet with the service account `client_email` as **Editor**.
+
+With neither backend the service still runs, with memory as the only record —
+fine for a smoke test, wrong for production.
 
 ### 4. Render
 
@@ -336,16 +356,22 @@ hook the verifier, or rebuild the APK without the gate. The design protects
 against lease copying between devices and against forged leases without the
 vendor key. It does not, and cannot, protect against the owner of the phone.
 
-**Sheets quotas.** Roughly 300 requests/minute/project and 60/minute/user.
-Every licence update is one write, serialised through a mutex at about one write
-per second. Fine for tens of licences, not for thousands of devices renewing at
-once. Move to Postgres/Redis before that.
+**Firestore quotas.** The free tier allows 50,000 reads, 20,000 writes and
+20,000 deletes per day, 1 GiB stored. One enrol or renewal costs one document
+write plus one nonce write; polling reads from memory. At 20,000 writes/day that
+is roughly 10,000 renewals — far beyond a sideloaded app's install base. Boot
+reads every licence, request and nonce once; keep the collection under a few
+thousand documents. Move to Postgres before that.
 
-**Single instance.** Pending requests, nonces and runtime settings are in
-memory. A restart loses pending approvals (the device just enrols again) and
-unused nonces (the app requests a new one). Do not scale to multiple Render
-instances: the rate limiter and mutex are per process, and the Sheets row map is
-per process.
+**Sheets quotas (legacy).** Roughly 300 requests/minute/project and 60/minute/user.
+Every licence update is one write, serialised through a mutex at about one write
+per second.
+
+**Single instance.** Licences, requests and nonces are cached in process and
+loaded at boot; pending requests and unused nonces survive a restart. Do not
+scale to multiple Render instances: the rate limiter, the nonce mutex and the
+cache are per process, so two instances can consume the same nonce and disagree
+about a licence written by the other.
 
 **Render free tier.** The service sleeps after inactivity. The first request
 after sleep takes a cold-start delay; the app's 15-second connect timeout may
@@ -356,13 +382,14 @@ leases do not. If Telegram is unreachable the API still serves polls and
 renewals; the approval message is simply not delivered, and the request stays
 pending until it is.
 
-**Settings persistence.** `/set` writes the `Settings` tab and the memory
-cache. On boot the service reads the tab; if it is missing or unreadable the
-defaults in `config.js` apply (`leaseDays: 10`, `enrollOpen: true`,
-`minVersion: 664`).
+**Settings persistence.** `/set` writes the `settings/state` document and the
+memory cache. On boot the service reads the document; if it is missing or
+unreadable the defaults in `config.js` apply (`leaseDays: 10`, `enrollOpen:
+true`, `minVersion: 664`).
 
-**Audit retention.** The in-memory audit buffer keeps the last 5,000 entries.
-Sheets keeps everything, subject to the sheet's own limits.
+**Audit retention.** The in-memory buffer keeps the last 5,000 entries;
+Firestore keeps everything. A failed audit write logs and continues — licensing
+does not stop because the log is unavailable.
 
 **One licence per fingerprint.** Each approved device gets its own `licenseId`.
 There is no shared team key.
@@ -374,7 +401,7 @@ cd license-server
 npm test
 ```
 
-45 tests cover:
+58 tests cover:
 
 - non-P-256 and junk keys rejected at enrolment challenge and enrolment
 - pending request created, admin notified, buttons carry the right request id
@@ -397,6 +424,9 @@ npm test
   enrolment is closed
 - minimum version enforced on enrol and renew with 426 + `minVersion`
 - signed time anchor verifies and is refused after its TTL
+- Firestore store: load on boot, write-before-cache, nonce consume + rollback,
+  settings and audit across a restart, revocations newest-first, missing
+  database explained, invalid document ids rejected
 - Sheets store: header mapping, write-before-cache, 429 retry, serialised writes
 - `/list`, `/set leaseDays` clamp, `/set enrollOpen`, `/set minVersion`,
   `/replace`, audit trail
