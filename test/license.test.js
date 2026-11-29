@@ -235,6 +235,19 @@ describe('enrolment', () => {
         expect(second.body.requestId).toBe(first.body.requestId);
         expect(await h.store.listRequests('pending')).toHaveLength(1);
     });
+    it('queues the request even when the bot cannot reach the admin', async () => {
+        const h = harness();
+        h.telegram.sendMessage = async () => {
+            throw new Error('telegram sendMessage 403: bot can\'t initiate conversation');
+        };
+        const device = newDevice();
+        const res = await enroll(h, device);
+        expect(res.status).toBe(200);
+        expect(res.body.status).toBe('pending');
+        expect(await h.store.listRequests('pending')).toHaveLength(1);
+        const audit = await h.store.listAudit(5);
+        expect(audit.some((entry) => entry.action === 'notify_failed')).toBe(true);
+    });
     it('refuses a revoked device at challenge time', async () => {
         const h = harness();
         const device = newDevice();

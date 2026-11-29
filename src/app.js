@@ -222,10 +222,18 @@ export function createApp(deps) {
             '',
             `lease ${settings.leaseDays} days · min ${settings.minVersion}`,
         ].join('\n');
-        await telegram.sendMessage(config.telegram.adminId, text, [[
-                { text: 'Approve', callback_data: `ap:${request.requestId}` },
-                { text: 'Reject', callback_data: `rj:${request.requestId}` },
-            ]]);
+        try {
+            await telegram.sendMessage(config.telegram.adminId, text, [[
+                    { text: 'Approve', callback_data: `ap:${request.requestId}` },
+                    { text: 'Reject', callback_data: `rj:${request.requestId}` },
+                ]]);
+        }
+        catch (error) {
+            // The request is already durable. A bot that cannot reach the admin
+            // (never pressed Start, blocked, Telegram down) must not fail the
+            // device; /pending and /approve still work from the admin side.
+            await audit('api', 'notify_failed', request.requestId, String(error?.message ?? error).slice(0, 160));
+        }
         return res.json({ requestId: request.requestId, pollToken, status: 'pending' });
     });
     /* ---------------------------------------------------------------- poll */
