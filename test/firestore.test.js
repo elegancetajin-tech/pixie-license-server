@@ -141,6 +141,17 @@ describe('FirestoreStore', () => {
         expect(store.licenses.has('lic-1')).toBe(false);
     });
 
+    it('keeps the permanent flag across a reload', async () => {
+        const db = fakeFirestore();
+        const first = new FirestoreStore(SETTINGS, db, 'test-project');
+        await first.init();
+        await first.putLicense({ ...seedLicense, permanent: true });
+
+        const second = new FirestoreStore(SETTINGS, db, 'test-project');
+        await second.init();
+        expect((await second.getLicense('lic-1')).permanent).toBe(true);
+    });
+
     it('persists a licence and reloads it in a new instance', async () => {
         const db = fakeFirestore();
         const first = new FirestoreStore(SETTINGS, db, 'test-project');

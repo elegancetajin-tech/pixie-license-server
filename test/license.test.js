@@ -551,6 +551,59 @@ describe('telegram webhook', () => {
         expect(h.telegram.sent.at(-1)?.text).toContain('active');
     });
 });
+describe('permanent licence', () => {
+    it('issues a hundred-year lease with perm, then reverts to the standard lease', async () => {
+        const h = harness();
+        const device = newDevice();
+        const res = await enroll(h, device);
+        await approve(h, res.body.requestId);
+        const poll = await request(h.app)
+            .get(`/v1/lease/${res.body.requestId}`)
+            .set('x-poll-token', res.body.pollToken);
+        const licenseId = poll.body.licenseId;
+
+        await admin(h, `/permanent ${licenseId}`);
+        const license = await h.store.getLicense(licenseId);
+        expect(license.permanent).toBe(true);
+        const claims = JSON.parse(Buffer.from(license.leaseJws.split('.')[1], 'base64url').toString());
+        expect(claims.perm).toBe(true);
+        expect((claims.exp - claims.iat) / 86_400).toBe(36_500);
+
+        await admin(h, `/temporary ${licenseId}`);
+        const after = await h.store.getLicense(licenseId);
+        expect(after.permanent).toBe(false);
+        const standard = JSON.parse(Buffer.from(after.leaseJws.split('.')[1], 'base64url').toString());
+        expect(standard.perm).toBeUndefined();
+        expect((standard.exp - standard.iat) / 86_400).toBe(10);
+    });
+
+    it('still refuses renewal after a permanent licence is revoked', async () => {
+        const h = harness();
+        const device = newDevice();
+        const res = await enroll(h, device);
+        await approve(h, res.body.requestId);
+        const poll = await request(h.app)
+            .get(`/v1/lease/${res.body.requestId}`)
+            .set('x-poll-token', res.body.pollToken);
+        const licenseId = poll.body.licenseId;
+
+        await admin(h, `/permanent ${licenseId}`);
+        await admin(h, `/revoke ${licenseId}`);
+        const challenge = await request(h.app)
+            .post(`/v1/challenge/${licenseId}`)
+            .send({ publicKey: device.spkiB64, appVersionCode: 664 });
+        expect(challenge.status).toBe(403);
+        expect(challenge.body.error).toBe('inactive');
+    });
+
+    it('requires a licence id', async () => {
+        const h = harness();
+        await admin(h, '/permanent');
+        const last = h.telegram.sent[h.telegram.sent.length - 1];
+        expect(last.text).toMatch(/Usage: \/permanent/);
+    });
+});
+
 describe('key rotation', () => {
     it('signs with the current kid and advertises previous kids', async () => {
         const h = harness();

@@ -82,10 +82,12 @@ export function createApp(deps) {
     }
     async function issueLease(license) {
         const settings = store.settings();
+        const permanent = Boolean(license.permanent);
         const lease = await signer.sign({
             licenseId: license.licenseId,
             fingerprint: license.fingerprint,
-            days: settings.leaseDays,
+            days: permanent ? 0 : settings.leaseDays,
+            permanent,
             minVersion: settings.minVersion,
         }, now());
         license.leaseJws = lease.jws;
@@ -436,6 +438,8 @@ export function createApp(deps) {
                     '/ban &lt;licenseId|fingerprint&gt;',
                     '/unban &lt;licenseId&gt;',
                     '/replace &lt;licenseId&gt; &lt;requestId&gt; — move a licence to a new device',
+                    '/permanent &lt;licenseId&gt; — no expiry, no renewal, no warnings',
+                    '/temporary &lt;licenseId&gt; — back to the standard lease',
                     '/settings — current policy and key ids',
                     '/set leaseDays &lt;1-30&gt;',
                     '/set enrollOpen &lt;true|false&gt;',
@@ -457,7 +461,8 @@ export function createApp(deps) {
                 if (!licenses.length)
                     return reply('No licences yet.');
                 const lines = licenses.map((l) => `${l.status === 'active' ? '✅' : '⛔'} <code>${l.licenseId}</code>  ` +
-                    `${l.fingerprint.slice(0, 10)}…  ${l.status}  exp ${fmtDate(l.expiresAt)}`);
+                    `${l.fingerprint.slice(0, 10)}…  ${l.status}  ` +
+                    `${l.permanent ? 'permanent' : `exp ${fmtDate(l.expiresAt)}`}`);
                 return reply(lines.join('\n'));
             }
             case '/revoke':
@@ -485,8 +490,10 @@ export function createApp(deps) {
                     });
                 }
                 await audit(`tg:${admin}`, command.slice(1), license.licenseId, license.status);
-                return reply(`<code>${license.licenseId}</code> is now <b>${license.status}</b>.\n` +
-                    'A device keeps its current lease until it expires.');
+                const note = license.permanent && license.status !== 'active'
+                    ? '\nThis is a permanent licence: the device keeps working offline until it next contacts the server, which may be never. Only /temporary plus a forced reconnect bounds it.'
+                    : '\nA device keeps its current lease until it expires.';
+                return reply(`<code>${license.licenseId}</code> is now <b>${license.status}</b>.${note}`);
             }
             case '/replace': {
                 const [licenseId, requestId] = args;
@@ -518,6 +525,30 @@ export function createApp(deps) {
                 return reply(`<code>${license.licenseId}</code> moved to ` +
                     `<code>${license.fingerprint.slice(0, 12)}…</code>.\n` +
                     'The old device keeps its lease until expiry, then cannot renew.');
+            }
+            case '/permanent':
+            case '/temporary': {
+                const licenseId = args[0];
+                if (!licenseId)
+                    return reply(`Usage: ${command} <licenseId>`);
+                const license = await store.getLicense(licenseId)
+                    ?? await store.findLicenseByFingerprint(licenseId);
+                if (!license)
+                    return reply('Unknown licence.');
+                const permanent = command === '/permanent';
+                if (Boolean(license.permanent) === permanent) {
+                    return reply(`<code>${license.licenseId}</code> is already ${permanent ? 'permanent' : 'temporary'}.`);
+                }
+                license.permanent = permanent;
+                await issueLease(license);
+                await audit(`tg:${admin}`, permanent ? 'permanent' : 'temporary', license.licenseId,
+                    permanent ? 'no expiry' : 'standard lease');
+                return reply(permanent
+                    ? `<code>${license.licenseId}</code> is now <b>permanent</b>.\n` +
+                        'The device picks it up on its next renewal, within the current lease. ' +
+                        'A permanent lease never expires, so revocation only lands when the device reconnects.'
+                    : `<code>${license.licenseId}</code> is back on the standard lease.\n` +
+                        'The device picks it up on its next renewal.');
             }
             case '/settings': {
                 const s = store.settings();

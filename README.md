@@ -43,7 +43,7 @@ license-server/
 │   ├── types.js      shared defaults
 │   └── util.js       ids, hashing, mutex
 ├── scripts/keys.js   vendor keypair generator
-├── test/             69 tests: enrolment, webhook auth, leases, renewal,
+├── test/             80 tests: enrolment, webhook auth, leases, renewal,
 │                     revocation, device binding, admin commands, storage
 ├── .env.example
 └── render.yaml
@@ -100,6 +100,7 @@ cannot move the lease clock.
 | renewal after expiry | allowed while licence status is `active` |
 | revocation | current lease stays valid until `exp`; no renewal after that |
 | ban | blocks enrolment and renewal; current lease still runs to `exp` |
+| permanent licence | no expiry, no renewal, no warnings; opt-in per licence with `/permanent` |
 | devices per licence | one fingerprint, enforced by lookup and by the `fp` claim |
 | reinstall, same Keystore key | fresh lease issued without another approval |
 | reinstall, key lost | new fingerprint, new approval required |
@@ -137,6 +138,27 @@ billing account; the code does the cleanup itself).
 Sheets remains available with the same contract and the same write-before-cache
 rule; the tabs and headers are created on first boot and rows are mapped by
 header name.
+
+### Moving a store
+
+`npm run migrate` copies licences, revocations and settings from one backend to
+another. It reads credentials from the environment or from
+`~/.pixie-setup.env` (`--env-file`), and accepts `*_FILE` paths.
+
+```bash
+# what would move, and from where
+npm run migrate -- --from sheets --to firestore --dry-run
+
+# the real copy
+npm run migrate -- --from sheets --to firestore
+
+# also carry pending requests and unexpired nonces
+npm run migrate -- --from sheets --to firestore --with-requests --with-nonces
+```
+
+Existing target licences are skipped, so re-running is safe; `--force`
+overwrites them. Licence ids, fingerprints, statuses, `permanent`, lease JWTs
+and revocation history are preserved, so devices keep their current leases.
 
 ## Setup
 
@@ -280,6 +302,8 @@ Time anchor: `typ: "pixie-time"`, claim `now`, `exp = iat + 300`.
 /ban <licenseId|fp>      revoke + block enrolment
 /unban <licenseId>       restore
 /replace <licenseId> <requestId>   move a licence to a new device key
+/permanent <licenseId>   no expiry, no renewal, no warnings
+/temporary <licenseId>   back to the standard lease
 /settings                current policy and key ids
 /set leaseDays <1-30>    runtime policy change
 /set enrollOpen <bool>   close enrolment for new devices
@@ -293,6 +317,14 @@ is a no-op: the request is no longer `pending`.
 `/replace` keeps the licence id, swaps the fingerprint and public key, and
 issues a fresh lease to the new device. The old device keeps its current lease
 until expiry and then cannot renew.
+
+`/permanent` sets `permanent: true`, issues a hundred-year lease carrying
+`perm: true`, and clears the day counter. The app shows `Permanent licence — no
+renewal needed`, never warns and never schedules a renewal. `/temporary`
+restores the standard lease on the next renewal. A revoked permanent licence
+keeps working until the device next contacts the server, which may be never —
+only `/temporary` plus a reconnect bounds it. Use it for devices you intend to
+stop managing, not as a substitute for approval.
 
 ## Security controls
 
@@ -401,7 +433,7 @@ cd license-server
 npm test
 ```
 
-69 tests cover:
+80 tests cover:
 
 - non-P-256 and junk keys rejected at enrolment challenge and enrolment
 - pending request created, admin notified, buttons carry the right request id
@@ -426,6 +458,10 @@ npm test
 - signed time anchor verifies and is refused after its TTL
 - backend selection: Firestore > Sheets > memory, production refuses memory,
   malformed keys rejected before serving
+- permanent licence: `perm` claim, hundred-year `exp`, `/permanent` and
+  `/temporary` toggles, revocation still blocks renewal
+- migration: licences, revocations and settings copy; re-runs skip; `force`
+  overwrites; dry runs write nothing; requests and nonces opt-in
 - Firestore store: load on boot, write-before-cache, nonce consume + rollback,
   settings and audit across a restart, revocations newest-first, missing
   database explained, invalid document ids rejected

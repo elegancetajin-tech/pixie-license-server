@@ -118,6 +118,7 @@ export class FirestoreStore extends MemoryStore {
                 replacedFrom: data.replacedFrom,
                 notes: data.notes,
                 leaseJws: data.leaseJws,
+                permanent: data.permanent === true,
             });
         });
 

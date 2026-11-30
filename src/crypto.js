@@ -42,6 +42,9 @@ export function verifyDeviceSignature(spkiDer, data, signature) {
         return false;
     }
 }
+/** A hundred years. `perm` tells the app not to warn or schedule renewal. */
+export const PERMANENT_DAYS = 36_500;
+
 export class LeaseSigner {
     kid;
     keyPromise;
@@ -52,12 +55,15 @@ export class LeaseSigner {
     async sign(claims, now = Date.now()) {
         const key = await this.keyPromise;
         const iat = Math.floor(now / 1000);
-        const exp = iat + Math.round(claims.days * 86_400);
+        const permanent = Boolean(claims.permanent);
+        const days = permanent ? PERMANENT_DAYS : claims.days;
+        const exp = iat + Math.round(days * 86_400);
         const jti = crypto.randomUUID();
         const jws = await new SignJWT({
             fp: claims.fingerprint,
             mv: claims.minVersion,
             v: 2,
+            ...(permanent ? { perm: true } : {}),
         })
             .setProtectedHeader({ alg: 'ES256', kid: this.kid, typ: LEASE_TYP })
             .setIssuer(ISSUER)

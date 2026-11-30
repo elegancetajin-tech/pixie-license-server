@@ -294,6 +294,7 @@ Run these once, in order.
 | minimum version | `POST /v1/enroll` with `appVersionCode: 1` | 426 with `minVersion: 664` |
 | renewal | wait until ≤4 days left, or revoke then re-approve a test device | new `leaseJws`, `lastRenewAt` updates |
 | revoke | `/revoke <licenseId>` | current lease runs to `exp`; renewal then 403 |
+| permanent | `/permanent <licenseId>` | `/list` shows `permanent`; app shows the permanent status |
 | audit | `/audit 10` | enrol, approve, renew entries |
 
 Do not test revocation on the only production device unless you can re-approve
@@ -310,6 +311,8 @@ it: revoking blocks renewal, and the device locks at lease expiry.
 /ban <licenseId|fingerprint>
 /unban <licenseId>
 /replace <licenseId> <requestId>
+/permanent <licenseId>
+/temporary <licenseId>
 /settings
 /set leaseDays 10
 /set enrollOpen false
@@ -324,11 +327,37 @@ it: revoking blocks renewal, and the device locks at lease expiry.
   lease until expiry and then cannot renew.
 - **Raise the minimum version** only after shipping a newer APK. Devices below
   it get 426 and a message to update.
-- **Settings survive restarts** because they are written to the `Settings` tab.
-- **Single instance only.** Do not enable autoscaling; pending requests and
-  nonces are in memory and the mutex is per process.
+- **Permanent licence**: `/permanent <licenseId>` issues a hundred-year lease
+  with `perm: true`. The app stops warning and stops renewing. A revoked
+  permanent device keeps working until it next contacts the server, possibly
+  never; `/temporary` plus a reconnect is the only way back to a bounded lease.
+- **Settings survive restarts** because they are written to the
+  `settings/state` document.
+- **Single instance only.** Do not enable autoscaling; the licence cache, rate
+  limiter and nonce mutex are per process.
 - **Free tier sleeps.** First request after idle can exceed the app's 15-second
   connect timeout; the activation screen retries.
+
+---
+
+## 8b. Moving a store
+
+Licences, revocations and settings move between backends with one command. It
+reads credentials from the environment or `~/.pixie-setup.env`:
+
+```bash
+cd license-server
+npm run migrate -- --from sheets --to firestore --dry-run
+npm run migrate -- --from sheets --to firestore
+```
+
+- Existing target licences are skipped; re-running is safe. `--force` overwrites.
+- Licence ids, fingerprints, statuses, `permanent` flags and lease JWTs are
+  preserved, so approved devices keep their current leases.
+- `--with-requests` and `--with-nonces` carry pending approvals and unexpired
+  challenges; without them a device simply gets a new challenge.
+- Point the Render service at the target backend first, then run the copy, then
+  check `/healthz` reports the new `storage`.
 
 ---
 

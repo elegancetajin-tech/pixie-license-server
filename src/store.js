@@ -5,6 +5,7 @@ import { newAuditId } from './util.js';
 const LICENSE_HEADER = [
     'licenseId', 'fingerprint', 'publicKey', 'status', 'issuedAt', 'expiresAt',
     'lastRenewAt', 'label', 'appVersion', 'replacedFrom', 'notes', 'leaseJws',
+    'permanent',
 ];
 const REQUEST_HEADER = [
     'requestId', 'fingerprint', 'publicKey', 'pollTokenHash', 'status',
@@ -29,6 +30,7 @@ function licenseRow(license) {
         license.issuedAt, license.expiresAt, license.lastRenewAt,
         license.label ?? '', license.appVersion ?? '', license.replacedFrom ?? '',
         license.notes ?? '', license.leaseJws ?? '',
+        license.permanent ? 'true' : '',
     ];
 }
 function requestRow(request) {
@@ -115,6 +117,7 @@ export class SheetsStore extends MemoryStore {
                 replacedFrom: optional(row[9]),
                 notes: optional(row[10]),
                 leaseJws: optional(row[11]),
+                permanent: text(row[12]) === 'true',
             });
             this.rows.licenses.set(licenseId, index + 2);
         });
